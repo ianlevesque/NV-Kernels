@@ -298,14 +298,23 @@ wake_connect_worker:
 static void rpcrdma_ep_removal_done(struct rpcrdma_notification *rn)
 {
 	struct rpcrdma_ep *ep = container_of(rn, struct rpcrdma_ep, re_rn);
-	struct rdma_cm_id *id = ep->re_id;
+	struct rdma_cm_id *id;
+
+	/* Notification registration does not own an endpoint reference,
+	 * and transport teardown racing this removal may already have
+	 * dropped the last reference. An endpoint in destruction divests
+	 * itself and unregisters this notification; there is nothing
+	 * left to wake. Never resurrect a zero kref.
+	 */
+	if (!kref_get_unless_zero(&ep->re_kref))
+		return;
+	id = ep->re_id;
 
 	/* The connect worker holds the transport send lock while waiting
 	 * for a CM event. Queuing a disconnect alone cannot release that
 	 * lock. Wake the worker explicitly, including removal before it
 	 * starts waiting. Keep the endpoint alive until notification ends.
 	 */
-	rpcrdma_ep_get(ep);
 	trace_xprtrdma_device_removal(id);
 	WRITE_ONCE(ep->re_device_removed, true);
 	xprt_force_disconnect(ep->re_xprt);
@@ -369,6 +378,12 @@ static void rpcrdma_ep_destroy(struct kref *kref)
 {
 	struct rpcrdma_ep *ep = container_of(kref, struct rpcrdma_ep, re_kref);
 
+	/* The kref is already zero: stop publishing this endpoint to
+	 * device-removal callbacks before the lengthy IB teardown below
+	 * gives one a chance to find it in destruction.
+	 */
+	rpcrdma_rn_unregister(ep->re_id->device, &ep->re_rn);
+
 	if (ep->re_id->qp) {
 		rdma_destroy_qp(ep->re_id);
 		ep->re_id->qp = NULL;
@@ -384,8 +399,6 @@ static void rpcrdma_ep_destroy(struct kref *kref)
 	if (ep->re_pd)
 		ib_dealloc_pd(ep->re_pd);
 	ep->re_pd = NULL;
-
-	rpcrdma_rn_unregister(ep->re_id->device, &ep->re_rn);
 
 	kfree(ep);
 	module_put(THIS_MODULE);

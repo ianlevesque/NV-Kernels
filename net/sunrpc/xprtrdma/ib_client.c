@@ -174,8 +174,17 @@ static void rpcrdma_remove_one(struct ib_device *device,
 	trace_rpcrdma_client_remove_one(device);
 
 	set_bit(RPCRDMA_RD_F_REMOVING, &rd->rd_flags);
-	xa_for_each(&rd->rd_xa, index, rn)
-		rn->rn_done(rn);
+	xa_for_each(&rd->rd_xa, index, rn) {
+		void (*done)(struct rpcrdma_notification *rn) =
+			READ_ONCE(rn->rn_done);
+
+		/* A concurrent rpcrdma_rn_unregister() clears rn_done
+		 * before erasing the entry; do not call through a
+		 * torn-down registration.
+		 */
+		if (done)
+			done(rn);
+	}
 
 	/*
 	 * Wait only if there are still outstanding notification
